@@ -4220,9 +4220,10 @@ static void collapsedTargets() {
     bool soon = eventShouts();
     if (discreet && !hovered && !alertOn && !chargeOn && !soon && !peeking) { sw.t = 120; sh.t = 5; sr.t = 2.5f; return; }
     float w = mode == PM_EVENT ? CW_EVENT : mode == PM_MUSIC ? CW_PLAY : mode == PM_ALERT ? 300.f : mode == PM_CHARGE ? 290.f : CW_IDLE, h = CH;
-    if (mode == PM_IDLE && !shelf.empty()) w += 30;
     // temporizador, cronómetro y música también llevan el estado (wifi, volumen, día, batería)
     float left = 78 + statusLeftW() + 12;
+    // reposo: el ancho sale de lo que ocupa el estado, con aire entre el volumen (o la bandeja) y la fecha
+    if (mode == PM_IDLE) w = std::max(CW_IDLE, 78 + statusLeftW() + 26 + statusRightW() + 15);
     if (mode == PM_TIMER) w = std::max(CW_IDLE, left + statusRightW() + 16 + counterW(tmRemaining() >= 3600000) + 38);
     else if (mode == PM_SW) w = std::max(CW_IDLE, left + statusRightW() + 16 + counterW(swElapsed() >= 3600000) + 36);
     else if (mode == PM_MUSIC) w = musicStatusX(hhmmNow()) + statusLeftW() + 6 + 170 + 12 + statusRightW() + 12 + 33;

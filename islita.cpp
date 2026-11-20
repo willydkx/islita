@@ -2142,6 +2142,10 @@ static void roundBtn(float cx, float cy, float r, D2D1_COLOR_F tint, float bgA, 
 
 // ---------------------------------------------------------------- píldora
 enum { PM_IDLE, PM_MUSIC, PM_EVENT, PM_ALERT, PM_TIMER, PM_SW, PM_CHARGE, PM_TMUSIC };  // PM_TMUSIC: temporizador con música sonando
+// avisos de evento que se han quitado con "ok" (título|día|hora): ese evento ya no sale en la píldora
+static std::set<std::wstring> evDismissed;
+static std::wstring evKey(const CalEvent& e) { return e.title + L"|" + std::to_wstring(e.day) + L"|" + std::to_wstring(e.start); }
+static D2D1_RECT_F evOkRect{}; static bool evOkOn = false;
 static const CalEvent* upcomingEvent(int* mins) {
     SYSTEMTIME st; GetLocalTime(&st);
     long t = daysFromCivil(st.wYear, st.wMonth, st.wDay); int now = st.wHour * 60 + st.wMinute;
@@ -2150,6 +2154,7 @@ static const CalEvent* upcomingEvent(int* mins) {
         if (e.day < t) continue;
         if (e.day > t) break;
         if (e.start < 0) continue;
+        if (!evDismissed.empty() && evDismissed.count(evKey(e))) continue;
         int diff = e.start - now;
         if (diff >= -10 && diff <= cfg.alertMins && (e.end < 0 || now < e.end) && (!best || e.start < best->start)) best = &e;
     }
@@ -2802,9 +2807,15 @@ static void drawCollapsed(float px, float py, float pw, int mode) {
         if (!e) return;
         dotText(tm, px + 16, cy, 2.0f, D2D1_COLOR_F{1, 1, 1, 1});
         colC(e->color); circle(px + 72, cy, 3.5f);
-        col(1, 1, 1, 0.8f); text(e->title, fSmall, px + 82, cy - 9, pw - 82 - 78, 18);
+        // botón "ok" a la derecha: quita el aviso de este evento
+        float bw = 30, bx = px + pw - 12 - bw;
+        col(1, 1, 1, 0.16f); fillRR(bx, cy - 9, bw, 18, 9);
+        col(1, 1, 1, 0.95f); text(L"ok", fSmall, bx, cy - 9, bw, 18, DWRITE_TEXT_ALIGNMENT_CENTER);
+        evOkRect = {bx - 6, cy - 14, bx + bw + 8, cy + 14}; evOkOn = gA > 0.5f;
         std::wstring when = mins <= 0 ? L"ahora" : L"en " + std::to_wstring(mins) + L" min";
-        colC(e->color); text(when, fSmall, px + pw - 15 - 70, cy - 9, 70, 18, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        float ww = textWidth(when, fSmall);
+        col(1, 1, 1, 0.8f); text(e->title, fSmall, px + 82, cy - 9, std::max(0.f, bx - 10 - ww - 10 - (px + 82)), 18);
+        colC(e->color); text(when, fSmall, bx - 10 - 70, cy - 9, 70, 18, DWRITE_TEXT_ALIGNMENT_TRAILING);
     } else if (mode == PM_TMUSIC) {  // carátula, hora, título pasando y la cuenta atrás con su anillo a la derecha
         float ax = px + 6;
         if (artSBmp) drawBitmapRounded(artSBmp, ax, cy - 11, 22, 6, 1);
@@ -4085,7 +4096,7 @@ static void render() {
     rt->BeginDraw();
     D2D1_COLOR_F clear{0, 0, 0, 0}; rt->Clear(&clear);
     D2D1_MATRIX_3X2_F I{1, 0, 0, 1, 0, 0}; rt->SetTransform(&I);
-    hits.clear();
+    hits.clear(); evOkOn = false;
     float p = clampf((h - CH) / (EH - CH), 0, 1.2f);
     float px = M, py = M;
     if (p > 0.01f) {  // sombra solo al abrir: así la píldora no bloquea clics alrededor
@@ -4206,7 +4217,7 @@ static bool eventShouts() {
     int em = 0; const CalEvent* e = cfg.alerts ? upcomingEvent(&em) : nullptr;
     if (!e || em > 15) return false;
     static std::wstring key; static ULONGLONG at = 0; static bool started = false;
-    std::wstring k = e->title + L"|" + std::to_wstring(e->day) + L"|" + std::to_wstring(e->start);
+    std::wstring k = evKey(*e);
     ULONGLONG n = nowMs();
     if (k != key) { key = k; at = n; started = em <= 0; }
     else if (em <= 0 && !started) { started = true; at = n; }
@@ -5414,6 +5425,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (dragKind) { dragEnd(lp); pressId = H_NONE; render(); return 0; }
         int id = expanded ? hitAt(lp) : H_NONE, was = pressId;
         pressId = H_NONE;
+        float ux = (short)LOWORD(lp) / scale, uy = (short)HIWORD(lp) / scale;
+        if (!expanded && evOkOn && pillMode() == PM_EVENT && ux >= evOkRect.left && ux <= evOkRect.right && uy >= evOkRect.top && uy <= evOkRect.bottom) {
+            int em = 0; if (const CalEvent* e = upcomingEvent(&em)) evDismissed.insert(evKey(*e));
+            KillTimer(h, T_EVSHOW); KillTimer(h, T_HOVER);
+            collapsedTargets(); startAnim(); render();
+            return 0;
+        }
         if (!expanded) openFromPill();
         else if (id && id == was) click(id);
         else if (!animating) render();

@@ -62,7 +62,7 @@ enum { WM_APP_MEDIA = WM_APP + 1, WM_APP_STATS, WM_APP_CAL, WM_APP_APPS, WM_APP_
 enum { H_NONE = 0, H_PREV, H_PLAY, H_NEXT, H_CPREV, H_CNEXT, H_CTITLE, H_CBACK, H_COPEN,
        H_TAB0 = 10, H_TAB1, H_GEAR, H_TM_PLAY, H_TM_RESET, H_TM_ADD, H_SW_L, H_SW_R, H_VOL, H_EDIT_CAL, H_EDIT_APPS, H_QUIT, H_TM_SKIP, H_BRI, H_CLAUDE, H_NEXTEV, H_SHELF_CLEAR, H_TRAYBTN, H_DEV_BTN, H_DEV_BACK, H_NET_BTN, H_BT_BTN, H_NET_MORE, H_BT_MORE, H_NET_DISC, H_NET_TOG, H_BT_TOG,
        H_DAY = 100, H_APP = 200, H_EVT = 300, H_TM_PRE = 400, H_Q = 420, H_SET = 440, H_SEG_ALERT = 460, H_SEG_SIZE = 470, H_SEG_OPA = 475, H_ACC = 480, H_SEG_TMODE = 486, H_PICK = 490, H_TM_MODE = 495, H_TAB2 = 499, H_SHELF = 600, H_SHELF_DEL = 650,
-       H_WIN = 730, H_APP_ADD = 731, H_SRCH = 740, H_SRCH_RES = 750, H_SRCH_PIN = 760, H_APPS_CARD = 789, H_APP_PAGE = 790, H_CTX_BG = 800, H_CTX = 801, H_TRAY = 900, H_DEV = 950, H_NET = 1000, H_BT = 1030, H_FOLD_BG = 1100, H_FOLD = 1101, H_MEDIA_APP = 1200 };
+       H_WIN = 730, H_APP_ADD = 731, H_SRCH = 740, H_SRCH_RES = 750, H_SRCH_PIN = 760, H_APPS_CARD = 789, H_APP_PAGE = 790, H_CTX_BG = 800, H_CTX = 801, H_TRAY = 900, H_DEV = 950, H_NET = 1000, H_BT = 1030, H_FOLD_BG = 1100, H_FOLD = 1101, H_MEDIA_APP = 1200, H_CLAUDE_VOZ = 1210 };
 
 // ---------------------------------------------------------------- utilidades
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
@@ -1690,6 +1690,16 @@ static void launchClaude() {
     std::wstring args = L"-d \"" + std::wstring(home) + L"\" cmd /k claude";
     if ((INT_PTR)ShellExecuteW(nullptr, L"open", L"wt.exe", args.c_str(), nullptr, SW_SHOWNORMAL) <= 32)
         ShellExecuteW(nullptr, L"open", L"cmd.exe", L"/k claude", home, SW_SHOWNORMAL);
+}
+// Claude Code en modo voz: dictado con Espacio (tap) y respuestas leídas en voz alta.
+// Todo va en %USERPROFILE%\.claude\voz\modo-voz.json (--settings), así las sesiones normales no cambian.
+static void launchClaudeVoz() {
+    wchar_t home[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    std::wstring cfg = std::wstring(home) + L"\\.claude\\voz\\modo-voz.json";
+    std::wstring cmd = L"claude --settings \"" + cfg + L"\"";
+    std::wstring args = L"--title \"Claude voz\" -d \"" + std::wstring(home) + L"\" cmd /k " + cmd;
+    if ((INT_PTR)ShellExecuteW(nullptr, L"open", L"wt.exe", args.c_str(), nullptr, SW_SHOWNORMAL) <= 32)
+        ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/k " + cmd).c_str(), home, SW_SHOWNORMAL);
 }
 
 // ---------------------------------------------------------------- temporizador y cronómetro
@@ -3936,8 +3946,13 @@ static void drawHeader(float ox, float oy) {
         line(qx + cosf(a) * 1.6f, gcy + sinf(a) * 1.6f, qx + cosf(a) * len, gcy + sinf(a) * len, 1.6f);
     }
     addHit(qx - 14, gcy - 14, 28, 28, H_CLAUDE);
+    // Claude Code con voz: micrófono naranja
+    float vx = qx - 34, vh = hv(H_CLAUDE_VOZ), kv = 1 - 0.1f * prs(H_CLAUDE_VOZ);
+    col(1, 1, 1, 0.08f + 0.08f * vh); circle(vx, gcy, 13 * kv);
+    colC(mix({0.851f, 0.467f, 0.341f, 1}, {1, 1, 1, 1}, 0.2f * vh)); glyph(L"", fIcon, vx, gcy);
+    addHit(vx - 14, gcy - 14, 28, 28, H_CLAUDE_VOZ);
     // buscador de aplicaciones (logo de Windows)
-    float wx = qx - 34, wh = hv(H_WIN), kw = 1 - 0.1f * prs(H_WIN), won = tw(18, view == V_SEARCH ? 1.f : 0.f, 14);
+    float wx = vx - 34, wh = hv(H_WIN), kw = 1 - 0.1f * prs(H_WIN), won = tw(18, view == V_SEARCH ? 1.f : 0.f, 14);
     col(1, 1, 1, 0.08f + 0.08f * wh + 0.12f * won); circle(wx, gcy, 13 * kw);
     winLogo(wx, gcy, 11 * kw, mix(WINBLUE, {1, 1, 1, 1}, 0.15f * wh));
     addHit(wx - 14, gcy - 14, 28, 28, H_WIN);
@@ -3948,6 +3963,7 @@ static void drawHeader(float ox, float oy) {
     addHit(yx - 14, gcy - 14, 28, 28, H_TRAYBTN);
     float lx = yx - 20 - 90;
     if (ch > 0.01f) { col(1, 1, 1, 0.75f * ch); text(L"Claude Code", fTiny, lx, hy, 90, hh, DWRITE_TEXT_ALIGNMENT_TRAILING); }
+    else if (vh > 0.01f) { col(1, 1, 1, 0.75f * vh); text(L"Claude con voz", fTiny, lx, hy, 90, hh, DWRITE_TEXT_ALIGNMENT_TRAILING); }
     else if (wh > 0.01f) { col(1, 1, 1, 0.75f * wh); text(L"Buscar apps", fTiny, lx, hy, 90, hh, DWRITE_TEXT_ALIGNMENT_TRAILING); }
     else if (yh > 0.01f) { col(1, 1, 1, 0.75f * yh); text(L"Segundo plano", fTiny, lx, hy, 90, hh, DWRITE_TEXT_ALIGNMENT_TRAILING); }
     // temporizador en marcha visible desde cualquier pestaña
@@ -5094,6 +5110,7 @@ static void click(int id) {
         if (pomo) { if (pomoPhase == 0) { pomoCount++; pomoArm(1); } else pomoArm(0); if (tmState) { tmEnd = nowMs() + tmDur; tmState = 1; } }
     }
     else if (id == H_CLAUDE) { setExpanded(false); launchClaude(); return; }
+    else if (id == H_CLAUDE_VOZ) { setExpanded(false); launchClaudeVoz(); return; }
     else if (id == H_WIN) { if (view == V_SEARCH) view = lastTab; else startSearch(); }
     else if (id == H_DEV_BTN) { closeLists(); devLoad(); devOpen = true; }
     else if (id == H_DEV_BACK) closeLists();

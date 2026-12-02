@@ -44,6 +44,7 @@
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
 #include <dwmapi.h>
 #include <wbemidl.h>
 #include <shlwapi.h>
@@ -57,12 +58,12 @@ static const float CW_IDLE = 276, CW_PLAY = 304, CW_EVENT = 340;  // ancho de la
 static const float TOPGAP = 6;                    // separación con el borde superior
 static const float M = 18;                        // margen para la sombra
 
-enum { T_TICK = 1, T_CLOCK, T_POLL, T_COLLAPSE, T_TRIM, T_HOVER, T_PEEK, T_CARET, T_TILES, T_BTLIST, T_PREVIEW, T_EVSHOW };
+enum { T_TICK = 1, T_CLOCK, T_POLL, T_COLLAPSE, T_TRIM, T_HOVER, T_PEEK, T_CARET, T_TILES, T_BTLIST, T_PREVIEW, T_EVSHOW, T_MIX };
 enum { WM_APP_MEDIA = WM_APP + 1, WM_APP_STATS, WM_APP_CAL, WM_APP_APPS, WM_APP_NET, WM_APP_VOL, WM_APP_VOLDEV, WM_APP_TESTCHARGE, WM_APP_TRAY, WM_APP_BTLIST, WM_APP_RADIO };  // TESTCHARGE: ver la animación de carga sin desenchufar
 enum { H_NONE = 0, H_PREV, H_PLAY, H_NEXT, H_CPREV, H_CNEXT, H_CTITLE, H_CBACK, H_COPEN,
-       H_TAB0 = 10, H_TAB1, H_GEAR, H_TM_PLAY, H_TM_RESET, H_TM_ADD, H_SW_L, H_SW_R, H_VOL, H_EDIT_CAL, H_EDIT_APPS, H_QUIT, H_TM_SKIP, H_BRI, H_CLAUDE, H_NEXTEV, H_SHELF_CLEAR, H_TRAYBTN, H_DEV_BTN, H_DEV_BACK, H_NET_BTN, H_BT_BTN, H_NET_MORE, H_BT_MORE, H_NET_DISC, H_NET_TOG, H_BT_TOG,
+       H_TAB0 = 10, H_TAB1, H_GEAR, H_TM_PLAY, H_TM_RESET, H_TM_ADD, H_SW_L, H_SW_R, H_VOL, H_EDIT_CAL, H_EDIT_APPS, H_QUIT, H_TM_SKIP, H_BRI, H_CLAUDE, H_NEXTEV, H_SHELF_CLEAR, H_TRAYBTN, H_DEV_BTN, H_DEV_BACK, H_NET_BTN, H_BT_BTN, H_NET_MORE, H_BT_MORE, H_NET_DISC, H_NET_TOG, H_BT_TOG, H_MIX_BTN, H_MIX_BACK,
        H_DAY = 100, H_APP = 200, H_EVT = 300, H_TM_PRE = 400, H_Q = 420, H_SET = 440, H_SEG_ALERT = 460, H_SEG_SIZE = 470, H_SEG_OPA = 475, H_ACC = 480, H_SEG_TMODE = 486, H_PICK = 490, H_TM_MODE = 495, H_TAB2 = 499, H_SHELF = 600, H_SHELF_DEL = 650,
-       H_WIN = 730, H_APP_ADD = 731, H_SRCH = 740, H_SRCH_RES = 750, H_SRCH_PIN = 760, H_APPS_CARD = 789, H_APP_PAGE = 790, H_CTX_BG = 800, H_CTX = 801, H_TRAY = 900, H_DEV = 950, H_NET = 1000, H_BT = 1030, H_FOLD_BG = 1100, H_FOLD = 1101, H_MEDIA_APP = 1200, H_CLAUDE_VOZ = 1210 };
+       H_WIN = 730, H_APP_ADD = 731, H_SRCH = 740, H_SRCH_RES = 750, H_SRCH_PIN = 760, H_APPS_CARD = 789, H_APP_PAGE = 790, H_CTX_BG = 800, H_CTX = 801, H_TRAY = 900, H_DEV = 950, H_NET = 1000, H_BT = 1030, H_FOLD_BG = 1100, H_FOLD = 1101, H_MEDIA_APP = 1200, H_CLAUDE_VOZ = 1210, H_MIXV = 1220, H_MIXM = 1230, H_MIXD = 1240, H_MIXDEV = 1250 };
 
 // ---------------------------------------------------------------- utilidades
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
@@ -2423,7 +2424,8 @@ static void radioToggle(int kind) {
     if (cur < 0 || radioBusy.exchange(true)) return;
     std::thread(radioWork, kind, cur ? 2 : 1).detach();
 }
-static void closeLists() { devOpen = wifiOpen = btOpen = false; gWifiListOpen = false; listScroll = 0; }
+static void mixFree();
+static void closeLists() { devOpen = wifiOpen = btOpen = false; gWifiListOpen = false; listScroll = 0; mixFree(); }
 static std::atomic<float> volLvl{-1.f}; static std::atomic<bool> volMuted{false};
 struct VolCb : IAudioEndpointVolumeCallback {
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID r, void** pp) override {
@@ -3619,6 +3621,190 @@ static void drawNextEvent(float x, float y, float w, float h, int idx) {
     addHit(x, y, w, h, H_NEXTEV);
 }
 
+static void render();
+// ---------------------------------------------------------------- mezclador por app (como EarTrumpet)
+// Solo existe con la lista abierta: al abrirla se leen las sesiones de audio de todas las salidas y se
+// agrupan por programa (Chrome y Discord abren varias); mientras se ve, un temporizador de 1 s la refresca
+// y solo se repinta si algo ha cambiado. Al cerrarla se suelta todo (sesiones, iconos, la fábrica de rutas).
+// La salida por app es la interfaz interna que usa Configuración > Mezclador de volumen
+// (Windows.Media.Internal.AudioPolicyConfig, versión de 21H2 en adelante; la misma que usa EarTrumpet).
+struct IAudioPolicyConfig_ : IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE u0() = 0; virtual HRESULT STDMETHODCALLTYPE u1() = 0; virtual HRESULT STDMETHODCALLTYPE u2() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u3() = 0; virtual HRESULT STDMETHODCALLTYPE u4() = 0; virtual HRESULT STDMETHODCALLTYPE u5() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u6() = 0; virtual HRESULT STDMETHODCALLTYPE u7() = 0; virtual HRESULT STDMETHODCALLTYPE u8() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u9() = 0; virtual HRESULT STDMETHODCALLTYPE u10() = 0; virtual HRESULT STDMETHODCALLTYPE u11() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u12() = 0; virtual HRESULT STDMETHODCALLTYPE u13() = 0; virtual HRESULT STDMETHODCALLTYPE u14() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u15() = 0; virtual HRESULT STDMETHODCALLTYPE u16() = 0; virtual HRESULT STDMETHODCALLTYPE u17() = 0;
+    virtual HRESULT STDMETHODCALLTYPE u18() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPersistedDefaultAudioEndpoint(UINT32 pid, EDataFlow f, ERole r, HSTRING dev) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPersistedDefaultAudioEndpoint(UINT32 pid, EDataFlow f, ERole r, HSTRING* dev) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ClearAllPersistedApplicationDefaultEndpoints() = 0;
+};
+static const IID IID_AudioPolicyConfig_ = {0xab3d4648, 0xe242, 0x459f, {0xb0, 0x2f, 0x54, 0x1c, 0x70, 0x30, 0x63, 0x24}};
+static const wchar_t* MMDEV_PRE = L"\\\\?\\SWD#MMDEVAPI#";
+static const wchar_t* MMDEV_SUF = L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+static IAudioPolicyConfig_* apc = nullptr; static bool apcTried = false;
+static IAudioPolicyConfig_* apcGet() {
+    if (apc || apcTried) return apc;
+    apcTried = true;
+    const wchar_t* cn = L"Windows.Media.Internal.AudioPolicyConfig"; HSTRING cls = nullptr;
+    WindowsCreateString(cn, (UINT32)wcslen(cn), &cls);
+    if (cls) { if (FAILED(RoGetActivationFactory(cls, IID_AudioPolicyConfig_, (void**)&apc))) apc = nullptr; WindowsDeleteString(cls); }
+    return apc;
+}
+struct MixSess { IAudioSessionControl2* ctl = nullptr; ISimpleAudioVolume* sv = nullptr; DWORD pid = 0; };
+struct MixApp { std::wstring key, exe, aumid, name, route; bool sys = false, active = false, mute = false; float vol = 1; std::vector<MixSess> s; };
+static std::vector<MixApp> mixApps; static bool mixOpen = false; static int mixDevFor = -1, mixScroll = 0, mixDrag = -1;
+static D2D1_RECT_F mixRect[8];
+static std::map<std::wstring, ID2D1Bitmap*> mixIcons; static std::map<std::wstring, std::wstring> mixNames;
+static std::wstring mixSig; static std::map<DWORD, std::wstring> mixHosts;
+// WebView2 suena en nombre de otra app (búsqueda de Windows, Teams, Claude...): se sube por los padres hasta ella
+static std::wstring mixHostOf(DWORD pid, const std::wstring& exe) {
+    if (!endsWithI(exe, L"\\msedgewebview2.exe")) return exe;
+    auto it = mixHosts.find(pid); if (it != mixHosts.end()) return it->second;
+    std::map<DWORD, DWORD> parent;
+    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (sn != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{sizeof pe};
+        for (BOOL ok = Process32FirstW(sn, &pe); ok; ok = Process32NextW(sn, &pe)) parent[pe.th32ProcessID] = pe.th32ParentProcessID;
+        CloseHandle(sn);
+    }
+    std::wstring r = exe; DWORD cur = pid;
+    for (int i = 0; i < 8; i++) {
+        auto pi = parent.find(cur); if (pi == parent.end() || !pi->second) break;
+        std::wstring e = exeOfPid(pi->second); if (e.empty()) break;
+        if (!endsWithI(e, L"\\msedgewebview2.exe")) { r = e; break; }
+        cur = pi->second;
+    }
+    mixHosts[pid] = r; return r;
+}
+static void mixRelease() { for (auto& a : mixApps) for (auto& s : a.s) { SafeRelease(s.sv); SafeRelease(s.ctl); } mixApps.clear(); }
+static void mixFree() {
+    KillTimer(gHwnd, T_MIX);
+    if (!mixOpen && mixApps.empty() && mixIcons.empty() && !apc) return;
+    mixRelease(); mixOpen = false; mixDevFor = -1; mixScroll = 0; mixDrag = -1; mixSig.clear();
+    for (auto& p : mixIcons) if (p.second) p.second->Release();
+    mixIcons.clear(); mixNames.clear(); mixHosts.clear(); SafeRelease(apc); apcTried = false;
+}
+static std::wstring mixDevIdFrom(const std::wstring& path) {  // "\\?\SWD#MMDEVAPI#{id}#{...}" -> "{id}"
+    std::wstring s = path; size_t pl = wcslen(MMDEV_PRE), sl = wcslen(MMDEV_SUF);
+    if (s.size() > pl && !_wcsnicmp(s.c_str(), MMDEV_PRE, pl)) s = s.substr(pl);
+    if (s.size() > sl && !_wcsicmp(s.c_str() + s.size() - sl, MMDEV_SUF)) s.resize(s.size() - sl);
+    return s;
+}
+// devuelve una firma de lo que se ve: si no cambia, no hace falta repintar
+static std::wstring mixLoad() {
+    mixRelease();
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return L"";
+    IMMDeviceCollection* c = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &c))) {
+        UINT n = 0; c->GetCount(&n);
+        for (UINT i = 0; i < n; i++) {
+            IMMDevice* dv = nullptr; if (FAILED(c->Item(i, &dv))) continue;
+            IAudioSessionManager2* sm = nullptr; IAudioSessionEnumerator* se = nullptr;
+            if (SUCCEEDED(dv->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&sm)) && SUCCEEDED(sm->GetSessionEnumerator(&se))) {
+                int ns = 0; se->GetCount(&ns);
+                for (int k = 0; k < ns; k++) {
+                    IAudioSessionControl* c1 = nullptr; IAudioSessionControl2* c2 = nullptr;
+                    if (FAILED(se->GetSession(k, &c1))) continue;
+                    c1->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&c2); c1->Release();
+                    if (!c2) continue;
+                    AudioSessionState st = AudioSessionStateExpired; c2->GetState(&st);
+                    DWORD pid = 0; c2->GetProcessId(&pid);
+                    bool sys = c2->IsSystemSoundsSession() == S_OK;
+                    std::wstring exe = sys ? L"" : mixHostOf(pid, exeOfPid(pid));
+                    if (st == AudioSessionStateExpired || (!sys && (exe.empty() || pid == GetCurrentProcessId()))) { c2->Release(); continue; }
+                    std::wstring key = sys ? L"*sys" : lowerW(exe);
+                    MixApp* a = nullptr; for (auto& m : mixApps) if (m.key == key) a = &m;
+                    if (!a) { mixApps.push_back({}); a = &mixApps.back(); a->key = key; a->exe = exe; a->sys = sys; if (!sys) a->aumid = aumidOfPid(pid, exe); }
+                    MixSess s; s.ctl = c2; s.pid = pid;
+                    c2->QueryInterface(__uuidof(ISimpleAudioVolume), (void**)&s.sv);
+                    bool act = st == AudioSessionStateActive;
+                    if (s.sv && (a->s.empty() || (act && !a->active))) { float v = 1; BOOL m = FALSE; s.sv->GetMasterVolume(&v); s.sv->GetMute(&m); a->vol = v; a->mute = m != FALSE; }
+                    a->active |= act; a->s.push_back(s);
+                }
+            }
+            SafeRelease(se); SafeRelease(sm); dv->Release();
+        }
+        c->Release();
+    }
+    en->Release();
+    for (auto& a : mixApps) {
+        if (a.sys) { a.name = L"Sonidos del sistema"; continue; }
+        auto it = mixNames.find(a.key);
+        if (it != mixNames.end()) a.name = it->second;
+        else {
+            if (!a.aumid.empty()) {
+                IShellItem* si = nullptr; LPWSTR dn = nullptr;
+                if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + a.aumid).c_str(), nullptr, IID_PPV_ARGS(&si)))) {
+                    if (SUCCEEDED(si->GetDisplayName(SIGDN_NORMALDISPLAY, &dn)) && dn) { a.name = dn; CoTaskMemFree(dn); }
+                    si->Release();
+                }
+            }
+            if (a.name.empty()) a.name = exeDescription(a.exe);
+            mixNames[a.key] = a.name;
+        }
+        if (IAudioPolicyConfig_* p = apcGet()) {  // salida elegida para esta app (vacía = la predeterminada)
+            HSTRING hs = nullptr;
+            if (SUCCEEDED(p->GetPersistedDefaultAudioEndpoint(a.s[0].pid, eRender, eMultimedia, &hs)) && hs) {
+                UINT32 l = 0; const wchar_t* b = WindowsGetStringRawBuffer(hs, &l);
+                a.route = mixDevIdFrom(std::wstring(b, l)); WindowsDeleteString(hs);
+            }
+        }
+    }
+    // primero las que suenan, luego por nombre; los sonidos del sistema al final
+    std::stable_sort(mixApps.begin(), mixApps.end(), [](const MixApp& x, const MixApp& y) {
+        if (x.sys != y.sys) return y.sys;
+        if (x.active != y.active) return x.active;
+        return _wcsicmp(x.name.c_str(), y.name.c_str()) < 0;
+    });
+    std::wstring sig;
+    for (auto& a : mixApps) { wchar_t b[48]; swprintf(b, 48, L"|%d%d%d|", (int)a.active, (int)a.mute, (int)lroundf(a.vol * 1000)); sig += a.key + b + a.route; }
+    return sig;
+}
+static void mixSetVol(int i, float v) {
+    if (i < 0 || i >= (int)mixApps.size()) return;
+    MixApp& a = mixApps[i]; a.vol = v;
+    for (auto& s : a.s) if (s.sv) { s.sv->SetMasterVolume(v, nullptr); if (v > 0 && a.mute) s.sv->SetMute(FALSE, nullptr); }
+    if (v > 0) a.mute = false;
+}
+static void mixToggleMute(int i) {
+    if (i < 0 || i >= (int)mixApps.size()) return;
+    MixApp& a = mixApps[i]; a.mute = !a.mute;
+    for (auto& s : a.s) if (s.sv) s.sv->SetMute(a.mute, nullptr);
+}
+static void mixRoute(int i, const std::wstring& devId) {  // devId vacío = volver a la predeterminada
+    IAudioPolicyConfig_* p = apcGet();
+    if (!p || i < 0 || i >= (int)mixApps.size()) return;
+    MixApp& a = mixApps[i];
+    HSTRING hs = nullptr;
+    if (!devId.empty()) { std::wstring full = MMDEV_PRE + devId + MMDEV_SUF; WindowsCreateString(full.c_str(), (UINT32)full.size(), &hs); }
+    std::set<DWORD> done;
+    for (auto& s : a.s) if (done.insert(s.pid).second) {
+        p->SetPersistedDefaultAudioEndpoint(s.pid, eRender, eMultimedia, hs);
+        p->SetPersistedDefaultAudioEndpoint(s.pid, eRender, eConsole, hs);
+    }
+    if (hs) WindowsDeleteString(hs);
+    a.route = devId;
+}
+static ID2D1Bitmap* mixIcon(const MixApp& a) {
+    auto it = mixIcons.find(a.key); if (it != mixIcons.end()) return it->second;
+    UINT px = (UINT)lroundf(22 * scale); ID2D1Bitmap* b = nullptr;
+    if (!a.aumid.empty()) b = thumbFor(L"shell:AppsFolder\\" + a.aumid, px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK);
+    if (!b && !a.exe.empty()) {
+        HICON h = iconFor(a.exe, SHIL_EXTRALARGE);
+        if (h) { b = bitmapFromIcon(h, px, false); DestroyIcon(h); }
+    }
+    mixIcons[a.key] = b; return b;
+}
+static void mixShow() { devLoad(); mixOpen = true; mixScroll = 0; mixDevFor = -1; mixSig = mixLoad(); SetTimer(gHwnd, T_MIX, 1000, nullptr); }
+static void mixTick() {  // cada segundo con la lista a la vista
+    if (mixDrag >= 0) return;  // arrastrando: no rehacer la lista debajo del dedo
+    std::wstring s = mixLoad();
+    if (s != mixSig) { mixSig = s; cacheValid = false; if (!animating) render(); }
+}
+
 static void slider(float x, float y, float w, float h, float v, const wchar_t* g, int id, int key, bool dragging, bool enabled) {
     float fv = dragging ? v : tw(key, v, 20);
     float ga = gA; if (!enabled) gA *= 0.4f;
@@ -3649,6 +3835,104 @@ static void listMore(float x, float ry, float w, float rh, const wchar_t* t, int
     col(1, 1, 1, 0.06f * hv(id)); fillRR(x + 8, ry, w - 16, rh - 3, 9);
     col(1, 1, 1, 0.55f + 0.3f * hv(id)); glyph(L"", fIcon, x + 24, cy); text(t, fSmall, x + 40, cy - 9, w - 54, 18);
     addHit(x + 8, ry, w - 16, rh - 3, id);
+}
+static const wchar_t* devGlyph(const std::wstring& name) {  // auriculares, pantalla o altavoz, por el nombre
+    std::wstring lo = lowerW(name);
+    auto has = [&](std::initializer_list<const wchar_t*> ws) { for (auto w_ : ws) if (lo.find(w_) != std::wstring::npos) return true; return false; };
+    return has({L"auricular", L"headphone", L"headset", L"cascos", L"arctis", L"steelseries", L"hyperx", L"airpods", L"buds"}) ? L""
+         : has({L"hdmi", L"displayport", L"monitor", L"nvidia high definition", L"amd high definition", L"display audio"}) ? L"" : L"";
+}
+static const AudioDev* devById(const std::wstring& id) { for (auto& d : devs) if (!_wcsicmp(d.id.c_str(), id.c_str())) return &d; return nullptr; }
+// deslizador del mezclador: el nombre de la app va dentro, claro sobre lo vacío y oscuro sobre lo lleno
+static void mixSlider(float x, float y, float w, float h, float v, bool mute, const std::wstring& name, int id, int key, bool dragging) {
+    float fv = dragging ? v : tw(key, v, 20);
+    col(1, 1, 1, 0.12f + 0.04f * hv(id)); fillRR(x, y, w, h, h / 2);
+    D2D1_RECT_F full{x, y, x + w * fv, y + h}, empty{x + w * fv, y, x + w, y + h};
+    rt->PushAxisAlignedClip(&full, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    col(1, 1, 1, mute ? 0.3f : 0.92f); fillRR(x, y, w, h, h / 2);
+    rt->PopAxisAlignedClip();
+    std::wstring pct = mute ? L"Silencio" : std::to_wstring((int)lroundf(v * 100)) + L"%";
+    float pw = textWidth(pct, fTiny), nw = w - 24 - pw - 8;
+    for (int pass = 0; pass < 2; pass++) {
+        bool dark = pass == 1 && !mute;
+        rt->PushAxisAlignedClip(pass ? &full : &empty, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if (dark) col(0.15f, 0.15f, 0.16f); else col(1, 1, 1, 0.92f);
+        textN(name, fSmall, x + 12, y, nw, h);
+        if (dark) col(0.15f, 0.15f, 0.16f, 0.7f); else col(1, 1, 1, 0.55f);
+        textN(pct, fTiny, x, y, w - 12, h, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        rt->PopAxisAlignedClip();
+    }
+    addHit(x, y, w, h, id);
+}
+static std::wstring mixDevKey; static int mixRowsVis = 4;
+static int mixIndexOf(const std::wstring& key) { for (int i = 0; i < (int)mixApps.size(); i++) if (mixApps[i].key == key) return i; return -1; }
+static void drawMixer(float x, float y, float w, float h) {
+    card(x, y, w, h);
+    int di = mixDevKey.empty() ? -1 : mixIndexOf(mixDevKey);
+    if (!mixDevKey.empty() && di < 0) mixDevKey.clear();  // la app ya no suena: volver a la lista
+    if (di >= 0) {  // elegir la salida de una app
+        const MixApp& a = mixApps[di];
+        float bx = x + 24, by = y + 21;
+        col(1, 1, 1, 0.08f + 0.1f * hv(H_MIX_BACK)); circle(bx, by, 11);
+        col(1, 1, 1, 0.85f); glyph(L"", fIcon, bx, by);
+        addHit(bx - 13, by - 13, 26, 26, H_MIX_BACK);
+        col(1, 1, 1, 0.5f); text(L"Salida de sonido de " + a.name, fCalHead, x + 42, y + 12, w - 56, 18);
+        const float rh = 27; int perCol = std::max(1, (int)((h - 46) / rh));
+        float cw = (w - 24) / 2;
+        int n = std::min((int)devs.size() + 1, perCol * 2);
+        for (int i = 0; i < n; i++) {
+            float rx = x + (i / perCol) * (cw + 8), ry = y + 40 + (i % perCol) * rh, cy = ry + (rh - 3) / 2;
+            bool cur = i == 0 ? a.route.empty() || !devById(a.route) : !_wcsicmp(devs[i - 1].id.c_str(), a.route.c_str());
+            int id = H_MIXDEV + i;
+            listRowBg(rx, ry, cw + 8, rh, id, cur);
+            std::wstring l = i == 0 ? L"La predeterminada" : devs[i - 1].name;
+            if (i == 0) { const AudioDev* d = devById(devCur); if (d) l += L" (" + d->name + L")"; }
+            col(1, 1, 1, cur ? 0.95f : 0.6f); glyph(i == 0 ? L"" : devGlyph(devs[i - 1].name), fIcon, rx + 24, cy);
+            col(1, 1, 1, cur ? 1.f : 0.8f); text(l, fSmall, rx + 40, cy - 9, cw + 8 - 40 - (cur ? 34 : 14), 18);
+            if (cur) { colC(ACC()); glyph(L"", fIcon, rx + cw + 8 - 26, cy); }
+            addHit(rx + 8, ry, cw - 8, rh - 3, id);
+        }
+        return;
+    }
+    listHead(x, y, w, L"Mezclador");
+    if (const AudioDev* d = devById(devCur)) {
+        col(1, 1, 1, 0.35f); text(d->name, fTiny, x + w / 2, y + 14, w / 2 - 18, 14, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    int n = (int)mixApps.size();
+    if (!n) { col(1, 1, 1, 0.4f); text(L"Ninguna app está usando el sonido", fSmall, x, y + h / 2 - 9, w, 18, DWRITE_TEXT_ALIGNMENT_CENTER); return; }
+    const float rh = 38; mixRowsVis = std::max(1, (int)((h - 44) / rh));
+    int rowsTot = (n + 1) / 2; mixScroll = std::clamp(mixScroll, 0, std::max(0, rowsTot - mixRowsVis));
+    float cw = (w - 16 - 10) / 2;
+    bool canRoute = apc != nullptr;
+    for (int r = 0; r < mixRowsVis; r++) for (int c = 0; c < 2; c++) {
+        int i = (mixScroll + r) * 2 + c, slot = r * 2 + c; if (i >= n) break;
+        const MixApp& a = mixApps[i];
+        float rx = x + 8 + c * (cw + 10), ry = y + 40 + r * rh, cy = ry + 16;
+        // icono: clic = silenciar
+        float ix = rx + 14, hh = hv(H_MIXM + slot);
+        if (hh > 0.01f) { col(1, 1, 1, 0.1f * hh); circle(ix, cy, 15); }
+        float ia = a.mute ? 0.35f : (a.active ? 1.f : 0.7f);
+        if (a.sys) { col(1, 1, 1, ia); glyph(L"", fIcon, ix, cy); }
+        else if (ID2D1Bitmap* b = mixIcon(a)) { D2D1_RECT_F d{ix - 11, cy - 11, ix + 11, cy + 11}; rt->DrawBitmap(b, &d, ia * gA, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr); }
+        else { col(1, 1, 1, 0.4f * ia); circle(ix, cy, 9); }
+        if (a.mute) { col(0.12f, 0.12f, 0.13f); circle(ix + 9, cy + 9, 7); colC(RED); glyph(L"", fTiny, ix + 9, cy + 9, 14); }
+        addHit(rx, ry, 28, 32, H_MIXM + slot);
+        float sx = rx + 32, sw_ = cw - 32 - (canRoute && !a.sys ? 32 : 0);
+        mixRect[slot] = {sx, ry + 3, sx + sw_, ry + 29};
+        mixSlider(sx, ry + 3, sw_, 26, a.vol, a.mute, a.name, H_MIXV + slot, 5000 + slot, dragKind == 4 && mixDrag == slot);
+        if (canRoute && !a.sys) {  // salida propia de la app
+            float dx = rx + cw - 13; int id = H_MIXD + slot; float dh = hv(id), dk = 1 - 0.1f * prs(id);
+            const AudioDev* rd = a.route.empty() ? nullptr : devById(a.route);
+            if (rd) colC(ACC(), 0.85f + 0.15f * dh); else col(1, 1, 1, 0.12f + 0.06f * dh);
+            circle(dx, cy, 13 * dk);
+            col(1, 1, 1, 0.9f); glyph(rd ? devGlyph(rd->name) : L"", fIcon, dx, cy);
+            addHit(dx - 14, cy - 15, 28, 30, id);
+        }
+    }
+    if (rowsTot > mixRowsVis) {  // hay más abajo o arriba: barrita a la derecha
+        float th = h - 52, bh = th * mixRowsVis / rowsTot, by = y + 44 + (th - bh) * mixScroll / std::max(1, rowsTot - mixRowsVis);
+        col(1, 1, 1, 0.18f); fillRR(x + w - 6, by, 2.5f, bh, 1.25f);
+    }
 }
 static void drawControls(float x, float y, float w, float h, int idx) {
     beginCard(idx, y); card(x, y, w, h);
@@ -3714,10 +3998,7 @@ static void drawControls(float x, float y, float w, float h, int idx) {
             float ry = y + 40 + i * rh, cy = ry + (rh - 3) / 2;
             bool cur = devs[i].id == devCur; int id = H_DEV + i;
             col(1, 1, 1, 0.07f * hv(id) + 0.05f * prs(id) + (cur ? 0.08f : 0.f)); fillRR(x + 8, ry, w - 16, rh - 3, 9);
-            std::wstring lo = lowerW(devs[i].name);
-            auto has = [&](std::initializer_list<const wchar_t*> ws) { for (auto w_ : ws) if (lo.find(w_) != std::wstring::npos) return true; return false; };
-            const wchar_t* g = has({L"auricular", L"headphone", L"headset", L"cascos", L"arctis", L"steelseries", L"hyperx", L"airpods", L"buds"}) ? L"\uE7F6"
-                             : has({L"hdmi", L"displayport", L"monitor", L"nvidia high definition", L"amd high definition", L"display audio"}) ? L"\uE7F4" : L"\uE7F5";
+            const wchar_t* g = devGlyph(devs[i].name);
             col(1, 1, 1, cur ? 0.95f : 0.6f); glyph(g, fIcon, x + 24, cy);
             col(1, 1, 1, cur ? 1.f : 0.8f); text(devs[i].name, fSmall, x + 40, cy - 9, w - 40 - (cur ? 34 : 14), 18);
             if (cur) { colC(ACC()); glyph(L"\uE73E", fIcon, x + w - 26, cy); }
@@ -3734,7 +4015,11 @@ static void drawControls(float x, float y, float w, float h, int idx) {
     col(1, 1, 1, 0.12f + 0.06f * dh_); circle(dvx, dvy, 13 * dk);
     col(1, 1, 1, 0.85f); glyph(L"\uE76C", fIcon, dvx, dvy);
     addHit(dvx - 14, dvy - 15, 28, 30, H_DEV_BTN);
-    float svw = vw - 34;
+    float mvx = dvx - 32, mh_ = hv(H_MIX_BTN), mk = 1 - 0.1f * prs(H_MIX_BTN);  // mezclador: volumen de cada app
+    col(1, 1, 1, 0.12f + 0.06f * mh_); circle(mvx, dvy, 13 * mk);
+    col(1, 1, 1, 0.85f); glyph(L"\uE9E9", fIcon, mvx, dvy);
+    addHit(mvx - 14, dvy - 15, 28, 30, H_MIX_BTN);
+    float svw = vw - 66;
     volRect = {vx, y + 36, vx + svw, y + 66};
     slider(vx, y + 36, svw, 30, mute ? 0 : v, mute || v < 0.01f ? L"\uE74F" : L"\uE767", H_VOL, 11, dragKind == 1, true);
     int b = briCur;
@@ -4009,6 +4294,8 @@ static void drawView(int v, float ox, float y) {
         drawMusic(x, y, 290, h, 0); x += 300;
         drawCalendar(x, y, 236, h, 1); x += 246;
         drawStats(x, y, ox + EW - 12 - x, h, 2);
+    } else if (v == V_TOOLS && mixOpen) {
+        drawMixer(x, y, EW - 24, h);
     } else if (v == V_TOOLS) {
         drawTimer(x, y, 250, h, 0); x += 260;
         drawNextEvent(x, y, 210, h, 1); x += 220;
@@ -4310,6 +4597,7 @@ static void setExpanded(bool e, int v = -1) {
     } else {
         gExpandedA = false;
         hoverId = pressId = H_NONE; dragKind = 0; dropHover = false; openedByDrag = false; collapsedTargets();
+        mixFree(); mixDevKey.clear();
     }
     startAnim();
 }
@@ -5113,6 +5401,15 @@ static void click(int id) {
     else if (id == H_CLAUDE_VOZ) { setExpanded(false); launchClaudeVoz(); return; }
     else if (id == H_WIN) { if (view == V_SEARCH) view = lastTab; else startSearch(); }
     else if (id == H_DEV_BTN) { closeLists(); devLoad(); devOpen = true; }
+    else if (id == H_MIX_BTN) { closeLists(); mixShow(); }
+    else if (id == H_MIX_BACK) mixDevKey.clear();
+    else if (id >= H_MIXM && id < H_MIXM + 8) mixToggleMute(mixScroll * 2 + id - H_MIXM);
+    else if (id >= H_MIXD && id < H_MIXD + 8) { int i = mixScroll * 2 + id - H_MIXD; if (i < (int)mixApps.size()) { devLoad(); mixDevKey = mixApps[i].key; } }
+    else if (id >= H_MIXDEV && id < H_MIXDEV + 16) {
+        int i = mixIndexOf(mixDevKey), k = id - H_MIXDEV;
+        if (i >= 0 && k <= (int)devs.size()) mixRoute(i, k == 0 ? std::wstring() : devs[k - 1].id);
+        mixDevKey.clear();
+    }
     else if (id == H_DEV_BACK) closeLists();
     else if (id == H_NET_BTN) { closeLists(); netList(); netScan(); wifiOpen = true; gWifiListOpen = true; }
     else if (id == H_BT_BTN) { closeLists(); btList(); btOpen = true; }
@@ -5169,6 +5466,11 @@ static void dragMove(LPARAM lp) {
         if (dragKind == 1) { if (vol) { vol->SetMasterVolumeLevelScalar(f, nullptr); if (f > 0) vol->SetMute(FALSE, nullptr); } twSnap(11, f); }
         else { briSet((int)lroundf(f * 100)); twSnap(14, f); }
         render();
+    } else if (dragKind == 4 && mixDrag >= 0) {
+        D2D1_RECT_F r = mixRect[mixDrag];
+        float f = clampf((x - r.left) / (r.right - r.left), 0, 1);
+        mixSetVol(mixScroll * 2 + mixDrag, f); twSnap(5000 + mixDrag, f);
+        render();
     } else if (dragKind == 3) {
         float dy = y - dragY0;
         if (fabsf(dy) > 3) dragMoved = true;
@@ -5191,6 +5493,7 @@ static void dragEnd(LPARAM lp) {
         pickT[dragCol] = cur; updatePick();
     }
     if (dragKind == 1) volPop();
+    if (dragKind == 4) mixDrag = -1;
     dragKind = 0;
 }
 
@@ -5385,6 +5688,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             dockCheckCover();
         } else if (wp == T_COLLAPSE) { KillTimer(h, T_COLLAPSE); if (!sActive) setExpanded(false); }
         else if (wp == T_BTLIST) { KillTimer(h, T_BTLIST); PostMessageW(h, WM_APP_BTLIST, 0, 0); }
+        else if (wp == T_MIX) { if (expanded && mixOpen && view == V_TOOLS) mixTick(); else mixFree(); }
         else if (wp == T_PREVIEW) { KillTimer(h, T_PREVIEW); if (!animating) render(); }
         else if (wp == T_EVSHOW) { KillTimer(h, T_EVSHOW); if (!expanded) { collapsedTargets(); startAnim(); } }
         else if (wp == T_CARET) { if (!sActive) { KillTimer(h, T_CARET); return 0; } sCaret = !sCaret; if (!animating) render(); }
@@ -5429,6 +5733,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         pressX = (short)LOWORD(lp) / scale; pressY = (short)HIWORD(lp) / scale;
         SetCapture(h);
         if (pressId == H_VOL || pressId == H_BRI) { dragKind = pressId == H_VOL ? 1 : 2; dragMove(lp); }
+        else if (pressId >= H_MIXV && pressId < H_MIXV + 8) { dragKind = 4; mixDrag = pressId - H_MIXV; dragMove(lp); }
         else if (pressId >= H_PICK && pressId < H_PICK + 3 && !pomo && tmState == 0) {
             dragKind = 3; dragCol = pressId - H_PICK; dragMoved = false; dragVel = 0;
             dragY0 = dragLastY = (short)HIWORD(lp) / scale; dragLastT = nowMs();
@@ -5460,6 +5765,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         LPARAM cl = MAKELPARAM(pt.x, pt.y);
         int id = hitAt(cl), d = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -1 : 1;
         if (view == V_SEARCH) { sScroll = std::clamp(sScroll + d, 0, sMaxScroll()); render(); return 0; }
+        if (view == V_TOOLS && mixOpen) {
+            if (id >= H_MIXV && id < H_MIXV + 8) {
+                int i = mixScroll * 2 + id - H_MIXV;
+                if (i < (int)mixApps.size()) mixSetVol(i, clampf(roundf(mixApps[i].vol * 20 - d) / 20, 0, 1));
+            } else if (mixDevKey.empty()) mixScroll = std::max(0, mixScroll + d);
+            render(); return 0;
+        }
         if ((wifiOpen || btOpen) && ((id >= H_NET && id < H_NET + 12) || (id >= H_BT && id < H_BT + 12) || id == H_NET_MORE || id == H_BT_MORE || id == H_NET_DISC)) {
             listScroll = std::max(0, listScroll + d); render(); return 0;
         }
@@ -5541,7 +5853,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_VOLDEV:
         volIndInit(); SafeRelease(vol);
-        if (devOpen) devLoad();
+        if (devOpen || mixOpen) devLoad();
         if (expanded) cacheValid = false;
         if (!animating) render();
         return 0;

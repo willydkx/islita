@@ -42,6 +42,7 @@ Está hecha en C++ nativo (Win32 + Direct2D), sin Electron ni .NET, para que con
   - Temporizador con ruleta como la del iPhone y modo Pomodoro (25 min de enfoque, 5 de descanso y 15 cada cuatro).
   - "Próximo": cuenta atrás hasta tu siguiente clase o evento, con aviso si es un examen o una entrega.
   - Volumen y brillo. Al cambiar el volumen suena un "pop" corto con el volumen nuevo. La flechita de la derecha del volumen elige la salida de sonido (altavoces, cascos, monitor...), como en la barra de tareas.
+  - Mezclador (el botón de al lado de la flechita): volumen y silencio de cada app que usa el sonido, como en EarTrumpet. Las apps hechas con WebView2 (WhatsApp, la búsqueda de Windows...) salen con su nombre. La flecha de cada app le pone su propia salida de sonido (por ejemplo, Discord por los cascos y la música por los altavoces) y Windows la recuerda.
   - Wi-Fi y Bluetooth, como en el panel rápido de Windows: pulsar los enciende o apaga y la flechita abre la lista. En la de wifi te conectas a las redes guardadas con un clic (las nuevas abren el panel de Windows para la contraseña). En la de Bluetooth, los cascos y altavoces emparejados se conectan y desconectan con un clic.
   - Accesos rápidos: cafeína (que no se apague la pantalla), silencio, captura de pantalla y bloquear.
 - **Bandeja**
@@ -110,7 +111,7 @@ Esa dirección da acceso de lectura a tu calendario, así que no la compartas. i
 
 - El panel solo se redibuja cuando cambia algo; en reposo, una vez por minuto para la hora.
 - El hilo de fondo va en modo eficiencia de Windows (EcoQoS) y con prioridad mínima.
-- Los sensores, el control de volumen y el brillo solo se activan con el panel abierto.
+- Los sensores, el control de volumen y el brillo solo se activan con el panel abierto. El mezclador solo lee las apps mientras se ve (una vez por segundo, y solo repinta si algo cambia) y al cerrarlo suelta todo.
 - El wifi y el volumen de la píldora se actualizan por avisos de Windows, sin consultar cada poco: solo se redibuja si cambian las barras, la conexión o el icono del volumen.
 - Las animaciones van al ritmo de la pantalla (máximo unos 75 fotogramas por segundo).
 

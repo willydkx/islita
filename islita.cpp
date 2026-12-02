@@ -61,7 +61,7 @@ static const float M = 18;                        // margen para la sombra
 enum { T_TICK = 1, T_CLOCK, T_POLL, T_COLLAPSE, T_TRIM, T_HOVER, T_PEEK, T_CARET, T_TILES, T_BTLIST, T_PREVIEW, T_EVSHOW, T_MIX };
 enum { WM_APP_MEDIA = WM_APP + 1, WM_APP_STATS, WM_APP_CAL, WM_APP_APPS, WM_APP_NET, WM_APP_VOL, WM_APP_VOLDEV, WM_APP_TESTCHARGE, WM_APP_TRAY, WM_APP_BTLIST, WM_APP_RADIO };  // TESTCHARGE: ver la animación de carga sin desenchufar
 enum { H_NONE = 0, H_PREV, H_PLAY, H_NEXT, H_CPREV, H_CNEXT, H_CTITLE, H_CBACK, H_COPEN,
-       H_TAB0 = 10, H_TAB1, H_GEAR, H_TM_PLAY, H_TM_RESET, H_TM_ADD, H_SW_L, H_SW_R, H_VOL, H_EDIT_CAL, H_EDIT_APPS, H_QUIT, H_TM_SKIP, H_BRI, H_CLAUDE, H_NEXTEV, H_SHELF_CLEAR, H_TRAYBTN, H_DEV_BTN, H_DEV_BACK, H_NET_BTN, H_BT_BTN, H_NET_MORE, H_BT_MORE, H_NET_DISC, H_NET_TOG, H_BT_TOG, H_MIX_BTN, H_MIX_BACK,
+       H_TAB0 = 10, H_TAB1, H_GEAR, H_TM_PLAY, H_TM_RESET, H_TM_ADD, H_SW_L, H_SW_R, H_VOL, H_EDIT_CAL, H_EDIT_APPS, H_QUIT, H_TM_SKIP, H_BRI, H_CLAUDE, H_NEXTEV, H_SHELF_CLEAR, H_TRAYBTN, H_DEV_BTN, H_DEV_BACK, H_NET_BTN, H_BT_BTN, H_NET_MORE, H_BT_MORE, H_NET_DISC, H_NET_TOG, H_BT_TOG, H_MIX_BTN, H_MIX_BACK, H_ES,
        H_DAY = 100, H_APP = 200, H_EVT = 300, H_TM_PRE = 400, H_Q = 420, H_SET = 440, H_SEG_ALERT = 460, H_SEG_SIZE = 470, H_SEG_OPA = 475, H_ACC = 480, H_SEG_TMODE = 486, H_PICK = 490, H_TM_MODE = 495, H_TAB2 = 499, H_SHELF = 600, H_SHELF_DEL = 650,
        H_WIN = 730, H_APP_ADD = 731, H_SRCH = 740, H_SRCH_RES = 750, H_SRCH_PIN = 760, H_APPS_CARD = 789, H_APP_PAGE = 790, H_CTX_BG = 800, H_CTX = 801, H_TRAY = 900, H_DEV = 950, H_NET = 1000, H_BT = 1030, H_FOLD_BG = 1100, H_FOLD = 1101, H_MEDIA_APP = 1200, H_CLAUDE_VOZ = 1210, H_MIXV = 1220, H_MIXM = 1230, H_MIXD = 1240, H_MIXDEV = 1250 };
 
@@ -3623,6 +3623,27 @@ static void drawNextEvent(float x, float y, float w, float h, int idx) {
 }
 
 static void render();
+// ---------------------------------------------------------------- ahorro de energía
+// Windows no tiene función pública para encenderlo: el botón de la Configuración rápida publica un aviso
+// interno (WNF) que vale 1 encendido y 2 apagado, y el sistema responde. islita hace lo mismo (sin permisos
+// de administrador). Se lee una vez por apertura del panel; no vigila nada en reposo.
+typedef LONG(NTAPI* NtQueryWnf_)(const ULONGLONG*, const void*, const void*, ULONG*, void*, ULONG*);
+typedef LONG(NTAPI* NtUpdateWnf_)(const ULONGLONG*, const void*, ULONG, const void*, const void*, ULONG, ULONG);
+static const ULONGLONG WNF_ENERGY_SAVER = 0x41c6013da3bc3075ULL;
+static int esState = -1; static bool esRead = false;  // -1 no disponible, 0 apagado, 1 encendido
+static int esGet() {
+    if (esRead) return esState;
+    esRead = true; esState = -1;
+    static auto q = (NtQueryWnf_)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryWnfStateData");
+    ULONG v = 0, sz = sizeof v, stamp = 0;
+    if (q && q(&WNF_ENERGY_SAVER, nullptr, nullptr, &stamp, &v, &sz) >= 0 && sz == 4 && (v == 1 || v == 2)) esState = v == 1;
+    return esState;
+}
+static void esSet(bool on) {
+    static auto u = (NtUpdateWnf_)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUpdateWnfStateData");
+    ULONG v = on ? 1 : 2;
+    if (u && u(&WNF_ENERGY_SAVER, &v, sizeof v, nullptr, nullptr, 0, 0) >= 0) esState = on;
+}
 // ---------------------------------------------------------------- mezclador por app (como EarTrumpet)
 // Solo existe con la lista abierta: al abrirla se leen las sesiones de audio de todas las salidas y se
 // agrupan por programa (Chrome y Discord abren varias); mientras se ve, un temporizador de 1 s la refresca
@@ -4024,8 +4045,16 @@ static void drawControls(float x, float y, float w, float h, int idx) {
     volRect = {vx, y + 36, vx + svw, y + 66};
     slider(vx, y + 36, svw, 30, mute ? 0 : v, mute || v < 0.01f ? L"\uE74F" : L"\uE767", H_VOL, 11, dragKind == 1, true);
     int b = briCur;
-    briRect = {vx, y + 72, vx + vw, y + 102};
-    slider(vx, y + 72, vw, 30, b < 0 ? 0 : b / 100.f, L"\uE793", H_BRI, 14, dragKind == 2, briAvail && b >= 0);
+    int es = esGet(); float bw_ = es >= 0 ? vw - 34 : vw;
+    if (es >= 0) {  // ahorro de energía: hoja a la derecha del brillo, como la salida de sonido junto al volumen
+        float ex = vx + vw - 13, ey = y + 87, eh = hv(H_ES), ek = 1 - 0.1f * prs(H_ES), on = tw(26, (float)es, 14);
+        float ea = 0.12f + 0.06f * eh; colC(mix({1, 1, 1, 1}, GREEN, on), ea + (1 - ea) * on); circle(ex, ey, 13 * ek);
+        col(1, 1, 1, 0.85f + 0.15f * on); glyph(L"\uEC0A", fIcon, ex, ey);
+        addHit(ex - 14, ey - 15, 28, 30, H_ES);
+        if (es) { colC(GREEN, 0.9f); text(L"Ahorro de energía", fTiny, x + w - 14 - 140, y + 14, 140, 14, DWRITE_TEXT_ALIGNMENT_TRAILING); }
+    }
+    briRect = {vx, y + 72, vx + bw_, y + 102};
+    slider(vx, y + 72, bw_, 30, b < 0 ? 0 : b / 100.f, L"\uE793", H_BRI, 14, dragKind == 2, briAvail && b >= 0);
     // wifi y bluetooth: abren su lista
     {
         float by2 = y + 110, bw2 = (vw - 8) / 2;
@@ -4057,7 +4086,7 @@ static void drawControls(float x, float y, float w, float h, int idx) {
         col(1, 1, 1, 0.6f); text(q[i].l, fTiny, cx - 30, qy + 18, 60, 14, DWRITE_TEXT_ALIGNMENT_CENTER);
         addHit(cx - 18, qy - 18, 36, 50, id);
     }
-    if (caffeine) { colC(ACC(), 0.9f); text(L"Pantalla siempre encendida", fTiny, x + w - 14 - 140, y + 14, 140, 14, DWRITE_TEXT_ALIGNMENT_TRAILING); }
+    if (caffeine && esState != 1) { colC(ACC(), 0.9f); text(L"Pantalla siempre encendida", fTiny, x + w - 14 - 140, y + 14, 140, 14, DWRITE_TEXT_ALIGNMENT_TRAILING); }
 }
 
 // ---------------------------------------------------------------- pestaña Ajustes
@@ -4647,7 +4676,7 @@ static void setExpanded(bool e, int v = -1) {
     expanded = e; cacheValid = false;
     KillTimer(gHwnd, T_COLLAPSE); KillTimer(gHwnd, T_HOVER);
     if (e) {
-        gExpandedA = true; chargeOn = false;
+        gExpandedA = true; chargeOn = false; esRead = false;
         view = v >= 0 ? v : lastTab; if (view < V_SET) lastTab = view;
         twSnap(1, (float)(view == V_SET ? lastTab : view)); twSnap(2, 1.f); shownView = prevView = view; twSnap(5, view == V_SET ? 0.25f : 1.f); twSnap(6, view == V_SET ? 1.f : 0.f);
         SYSTEMTIME st; GetLocalTime(&st); calY = st.wYear; calM = st.wMonth; selDay = 0; twSnap(8, 0);
@@ -5483,6 +5512,7 @@ static void click(int id) {
     else if (id == H_WIN) { if (view == V_SEARCH) view = lastTab; else startSearch(); }
     else if (id == H_DEV_BTN) { closeLists(); devLoad(); devOpen = true; }
     else if (id == H_MIX_BTN) { closeLists(); mixShow(); }
+    else if (id == H_ES) esSet(esState != 1);
     else if (id == H_MIX_BACK) mixDevKey.clear();
     else if (id >= H_MIXM && id < H_MIXM + 8) mixToggleMute(mixScroll * 2 + id - H_MIXM);
     else if (id >= H_MIXD && id < H_MIXD + 8) { int i = mixScroll * 2 + id - H_MIXD; if (i < (int)mixApps.size()) { devLoad(); mixDevKey = mixApps[i].key; } }

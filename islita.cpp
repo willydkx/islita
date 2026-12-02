@@ -2107,7 +2107,8 @@ static int dowOf(int y, int m, int d) {  // 0 = domingo
 }
 
 // ---------------------------------------------------------------- controles estilo iOS
-static void card(float x, float y, float w, float h) { col(1, 1, 1, 0.11f); fillRR(x, y, w, h, 22); }
+static bool gNoCardBg = false;
+static void card(float x, float y, float w, float h) { if (gNoCardBg) return; col(1, 1, 1, 0.11f); fillRR(x, y, w, h, 22); }
 static float gViewA = 1, gOpen = 1;
 // aparición escalonada de las tarjetas al abrir
 static void beginCard(int i, float& y) {
@@ -3867,7 +3868,7 @@ static void mixSlider(float x, float y, float w, float h, float v, bool mute, co
 static std::wstring mixDevKey; static int mixRowsVis = 4;
 static int mixIndexOf(const std::wstring& key) { for (int i = 0; i < (int)mixApps.size(); i++) if (mixApps[i].key == key) return i; return -1; }
 static void drawMixer(float x, float y, float w, float h) {
-    card(x, y, w, h);
+    beginCard(0, y); card(x, y, w, h);
     int di = mixDevKey.empty() ? -1 : mixIndexOf(mixDevKey);
     if (!mixDevKey.empty() && di < 0) mixDevKey.clear();  // la app ya no suena: volver a la lista
     if (di >= 0) {  // elegir la salida de una app
@@ -4288,18 +4289,53 @@ static void drawTray(float x, float y, float w, float h) {
         addHit(tx, ty, tw_, th, id);
     }
 }
+// Navegación fluida: antes de cambiar de pestaña, abrir una lista o cambiar de mes se dibuja una vez lo que
+// se ve en la imagen de caché (cacheRT). Durante la transición esa foto sale hacia un lado y lo nuevo entra
+// del otro, en vivo. Lo viejo no se vuelve a dibujar en cada fotograma: cuesta lo mismo que antes o menos.
+// navCard: -2 nada, -1 toda la vista, 0..2 solo esa tarjeta (el resto se queda quieto).
+static int navCard = -2; static float navDir = 1, navT = 1;
+static const int NAVK = 25;
+// una tarjeta en transición: fondo quieto, la foto de lo viejo sale y lo nuevo entra, recortado a la tarjeta
+template <class F> static void navWrap(int idx, float ox, float x, float y, float w, float h, F fn) {
+    if (navCard != idx || navT >= 0.999f) { fn(); return; }
+    float t = navT, ga = gA, va = gViewA; bool hs = hitsOn;
+    float yy = y; beginCard(idx, yy); card(x, y, w, h);
+    D2D1_RECT_F clip{x, y, x + w, y + h};
+    rt->PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    float ao = clampf(1 - t * 1.8f, 0, 1);
+    if (ao > 0.01f && cacheRT) {
+        ID2D1Bitmap* cb = nullptr; cacheRT->GetBitmap(&cb);
+        float dx = roundf(-navDir * 24 * t * scale) / scale;  // a píxel entero: copia directa, sin interpolar
+        D2D1_RECT_F src{x - ox, 44, x - ox + w, 44 + h}, d{x + dx, y, x + dx + w, y + h};
+        if (cb) { rt->DrawBitmap(cb, &d, ao * gA, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src); cb->Release(); }
+    }
+    float an = clampf((t - 0.2f) / 0.8f, 0, 1);
+    if (an > 0.01f) {
+        D2D1_MATRIX_3X2_F m0; rt->GetTransform(&m0);
+        float dx = navDir * 24 * (1 - t);
+        D2D1_MATRIX_3X2_F m = m0; m.dx += dx * m0.m11; m.dy += dx * m0.m12;
+        rt->SetTransform(&m);
+        gNoCardBg = true; gViewA = va * an; hitsOn = hs && t > 0.6f;
+        fn();
+        gNoCardBg = false; rt->SetTransform(&m0);
+    }
+    rt->PopAxisAlignedClip();
+    gViewA = va; hitsOn = hs; gA = ga;
+}
 static void drawView(int v, float ox, float y) {
     float h = EH - 44 - 12, x = ox + 12;
     if (v == 0) {
-        drawMusic(x, y, 290, h, 0); x += 300;
-        drawCalendar(x, y, 236, h, 1); x += 246;
-        drawStats(x, y, ox + EW - 12 - x, h, 2);
+        navWrap(0, ox, x, y, 290, h, [=] { drawMusic(x, y, 290, h, 0); }); x += 300;
+        navWrap(1, ox, x, y, 236, h, [=] { drawCalendar(x, y, 236, h, 1); }); x += 246;
+        float w3 = ox + EW - 12 - x;
+        navWrap(2, ox, x, y, w3, h, [=] { drawStats(x, y, w3, h, 2); });
     } else if (v == V_TOOLS && mixOpen) {
-        drawMixer(x, y, EW - 24, h);
+        navWrap(0, ox, x, y, EW - 24, h, [=] { drawMixer(x, y, EW - 24, h); });
     } else if (v == V_TOOLS) {
-        drawTimer(x, y, 250, h, 0); x += 260;
-        drawNextEvent(x, y, 210, h, 1); x += 220;
-        drawControls(x, y, ox + EW - 12 - x, h, 2);
+        navWrap(0, ox, x, y, 250, h, [=] { drawTimer(x, y, 250, h, 0); }); x += 260;
+        navWrap(1, ox, x, y, 210, h, [=] { drawNextEvent(x, y, 210, h, 1); }); x += 220;
+        float w3 = ox + EW - 12 - x;
+        navWrap(2, ox, x, y, w3, h, [=] { drawControls(x, y, w3, h, 2); });
     } else if (v == V_SHELF) {
         drawShelf(x, y, EW - 24, h);
     } else if (v == V_SEARCH) {
@@ -4364,6 +4400,15 @@ static void buildCache() {
     cacheHits.swap(hits); hits.swap(keep);
     rt = saved; hitsOn = hs; gA = ga;
     cacheValid = true;
+}
+static void navBegin(int cardIdx, float dir) {
+    if (!expanded || !visible || !springsSettled() || !rt) return;  // abriendo o cerrando: ya hay animación
+    navCard = -2; gNoCardBg = cardIdx >= 0;
+    buildCache();
+    gNoCardBg = false; cacheValid = false;  // la foto es de lo viejo: para abrir/cerrar se rehace
+    if (!cacheRT) return;
+    navCard = cardIdx; navDir = dir; navT = 0; twFrom(NAVK, 0.f, 1.f, 11);
+    startAnim();
 }
 
 // paso de la marquesina sin repintar toda la píldora: se borra y se vuelve a pintar solo la franja del texto
@@ -4460,8 +4505,8 @@ static void render() {
         D2D1_MATRIX_3X2_F base{s, 0, 0, s, cx - s * cx, py - s * py};
         float ox = cx - EW / 2;
         // abriendo o cerrando: el contenido se dibuja una vez en una imagen y solo se escala y difumina
-        if (view != shownView) { prevView = shownView; shownView = view; twFrom(2, 0.f, 1.f, 11); }
-        bool inTransition = tw(2, 1.f, 11) < 0.999f;
+        if (view != shownView) { prevView = shownView; shownView = view; if (navCard == -1) prevView = view; else twFrom(2, 0.f, 1.f, 11); }
+        bool inTransition = tw(2, 1.f, 11) < 0.999f || (navCard != -2 && tw(NAVK, 1.f, 11) < 0.999f);
         bool useCache = !springsSettled() && !inTransition;
         if (useCache && !cacheValid) buildCache();
         if (useCache && cacheRT) {
@@ -4483,6 +4528,21 @@ static void render() {
         bool canHit = expanded && ae > 0.85f;
         hitsOn = canHit; gA = ae;
         drawHeader(ox, py);
+        navT = navCard != -2 ? easeOut(tw(NAVK, 1.f, 11)) : 1.f;
+        if (navCard != -2 && navT >= 0.999f) { navCard = -2; navT = 1; }
+        if (navCard == -1) {  // toda la vista: la foto sale, lo nuevo entra
+            float t = navT, ao = clampf(1 - t * 1.8f, 0, 1);
+            if (ao > 0.01f && cacheRT) {
+                ID2D1Bitmap* cb = nullptr; cacheRT->GetBitmap(&cb);
+                float dx = roundf(-navDir * 36 * t * scale) / scale;  // a píxel entero: copia directa, sin interpolar
+                D2D1_RECT_F src{0, 44, EW, EH}, d{ox + dx, py + 44, ox + dx + EW, py + EH};
+                if (cb) { rt->DrawBitmap(cb, &d, ao * ae, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src); cb->Release(); }
+            }
+            gViewA = clampf((t - 0.2f) / 0.8f, 0, 1);
+            hitsOn = canHit && t > 0.6f;
+            if (gViewA > 0.01f) drawView(view, ox + navDir * 36 * (1 - t), py + 44);
+            gViewA = 1;
+        } else {
         // la vista anterior sale hacia un lado y la nueva entra desde el otro; las de en medio no aparecen
         float t = easeOut(tw(2, 1.f, 11));
         float dir = view > prevView ? 1.f : -1.f;
@@ -4495,6 +4555,7 @@ static void render() {
             gViewA = a;
             hitsOn = canHit && t > 0.6f;
             drawView(view, ox + dir * 36 * (1 - t), py + 44);
+        }
         }
         rt->SetTransform(&I);
         }
@@ -5360,7 +5421,27 @@ static void setCaffeine(bool on) {
 static void applySize() { updateMonitor(); ensureDib(); }
 
 static void openMediaApp();
+static void navForClick(int id) {
+    auto tabDir = [](int target) { return (float)(view >= V_SET || target < view ? -1 : 1); };
+    if (id == H_TAB0 || id == H_TAB1) { int t = id - H_TAB0; if (t != view) navBegin(-1, tabDir(t)); }
+    else if (id == H_TAB2) { if (view != V_SHELF) navBegin(-1, tabDir(V_SHELF)); }
+    else if (id == H_GEAR) navBegin(-1, view == V_SET ? -1.f : 1.f);
+    else if (id == H_TRAYBTN) navBegin(-1, view == V_TRAY ? -1.f : 1.f);
+    else if (id == H_WIN) navBegin(-1, view == V_SEARCH ? -1.f : 1.f);
+    else if (id == H_MIX_BTN) navBegin(-1, 1);
+    else if (id == H_DEV_BACK) navBegin(mixOpen ? -1 : 2, -1);
+    else if (id == H_DEV_BTN || id == H_NET_BTN || id == H_BT_BTN) navBegin(2, 1);
+    else if (id >= H_DEV && id < H_DEV + 20) navBegin(2, -1);
+    else if (id >= H_MIXD && id < H_MIXD + 8) navBegin(0, 1);
+    else if (id == H_MIX_BACK || (id >= H_MIXDEV && id < H_MIXDEV + 16)) navBegin(0, -1);
+    else if (view == V_HOME && (id == H_CPREV || id == H_CNEXT)) navBegin(1, id == H_CNEXT ? 1.f : -1.f);
+    else if (view == V_HOME && id == H_CTITLE) {
+        SYSTEMTIME st; GetLocalTime(&st); int d = (st.wYear - calY) * 12 + (st.wMonth - calM);
+        if (d) navBegin(1, d > 0 ? 1.f : -1.f);
+    }
+}
 static void click(int id) {
+    navForClick(id);
     if (id == H_TAB0 || id == H_TAB1) { view = lastTab = id - H_TAB0; }
     else if (id == H_TAB2) { view = lastTab = V_SHELF; }
     else if (id == H_GEAR) { view = view == V_SET ? lastTab : V_SET; }
@@ -5451,6 +5532,8 @@ static void click(int id) {
     else if (id == H_EDIT_APPS) { ShellExecuteW(nullptr, L"open", L"notepad.exe", appsFile.c_str(), nullptr, SW_SHOWNORMAL); setExpanded(false); return; }
     else if (id == H_QUIT) { DestroyWindow(gHwnd); return; }
     if (id >= H_SET && id < H_ACC + 6) saveSettings();
+    // la transición empieza a contar cuando lo nuevo ya está cargado (si no, el primer paso daría un salto)
+    if (navCard != -2) { QueryPerformanceCounter(&lastTick); twFrom(NAVK, 0.f, 1.f, 11); }
     render();
 }
 static int hitAt(LPARAM lp) {

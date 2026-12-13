@@ -1001,7 +1001,32 @@ static void loadApps() {
 #endif
 static const IID IID_IImageList_ = {0x46EB5926, 0x582E, 0x4017, {0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50}};
 
+// iconos que se actualizan solos: se apunta la fecha de cada archivo cuyo icono se ha leído; si cambia
+// (p. ej. al reinstalar una app con otro icono), se vuelve a leer, y del propio archivo, no de la caché del explorador
+static std::map<std::wstring, FILETIME> iconSeen;  // ruta en minúsculas -> fecha del archivo al leer su icono
+static std::set<std::wstring> iconDirect;          // rutas que han cambiado
+static std::wstring icLow(std::wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
+static void iconNote(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) iconSeen[icLow(path)] = a.ftLastWriteTime;
+}
+static bool iconsStale() {  // solo unas pocas llamadas a GetFileAttributesEx: se mira al abrir la isla o al entrar en el dock
+    bool any = false;
+    for (auto& e : iconSeen) {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(e.first.c_str(), GetFileExInfoStandard, &a)) continue;  // a medio reinstalar: esperar
+        if (CompareFileTime(&a.ftLastWriteTime, &e.second) != 0) {
+            iconDirect.insert(e.first); any = true;
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, e.first.c_str(), nullptr);  // que el explorador también lo sepa
+        }
+    }
+    return any;
+}
 static HICON iconFor(const std::wstring& path, int list) {
+    if (!iconDirect.empty() && iconDirect.count(icLow(path))) {
+        HICON lg = nullptr;
+        if (SUCCEEDED(SHDefExtractIconW(path.c_str(), 0, 0, &lg, nullptr, list == SHIL_JUMBO ? 256 : 48)) && lg) return lg;
+    }
     SHFILEINFOW fi{};
     if (!SHGetFileInfoW(path.c_str(), 0, &fi, sizeof fi, SHGFI_SYSICONINDEX)) return nullptr;
     void* il = nullptr;
@@ -1032,6 +1057,7 @@ static ID2D1Bitmap* bitmapFromIcon(HICON hi, UINT px, bool checkJumbo) {
     return out;
 }
 static ID2D1Bitmap* thumbFor(const std::wstring& path, UINT px, int flags = SIIGBF_BIGGERSIZEOK);
+static void iconsCheck();
 static void loadIcons() {
     if (iconsLoaded) return;
     iconsLoaded = true;
@@ -1041,6 +1067,7 @@ static void loadIcons() {
         if (!_wcsnicmp(src.c_str(), L"shell:", 6)) { a.bmp = thumbFor(src, px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK); continue; }  // apps del menú Inicio
         if (src.find(L'\\') == std::wstring::npos) { wchar_t full[MAX_PATH]; if (SearchPathW(nullptr, src.c_str(), nullptr, MAX_PATH, full, nullptr)) src = full; }
         if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        iconNote(src);
         HICON h = iconFor(src, SHIL_JUMBO);
         if (h) { a.bmp = bitmapFromIcon(h, px, true); DestroyIcon(h); }
         if (!a.bmp && (h = iconFor(src, SHIL_EXTRALARGE))) { a.bmp = bitmapFromIcon(h, px, false); DestroyIcon(h); }
@@ -1167,6 +1194,7 @@ static ID2D1Bitmap* runIcon(const RunApp& r) {
     UINT px = (UINT)lroundf(ICON_DIP * scale); ID2D1Bitmap* b = nullptr;
     if (!r.aumid.empty()) b = thumbFor(L"shell:AppsFolder\\" + r.aumid, px, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK);
     if (!b && !r.exe.empty()) {
+        iconNote(r.exe);
         HICON h = iconFor(r.exe, SHIL_JUMBO);
         if (h) { b = bitmapFromIcon(h, px, true); DestroyIcon(h); }
         if (!b && (h = iconFor(r.exe, SHIL_EXTRALARGE))) { b = bitmapFromIcon(h, px, false); DestroyIcon(h); }
@@ -4682,6 +4710,7 @@ static void setExpanded(bool e, int v = -1) {
         SYSTEMTIME st; GetLocalTime(&st); calY = st.wYear; calM = st.wMonth; selDay = 0; twSnap(8, 0);
         FILETIME fs = fileStamp(appsFile);
         if (CompareFileTime(&fs, &appsStamp) != 0) loadApps();
+        iconsCheck();
         sw.t = EW; sh.t = EH; sr.t = ER;
         SetEvent(gWake);
     } else {
@@ -4906,6 +4935,11 @@ static void dockRefresh() {
     if (CompareFileTime(&fs, &appsStamp) != 0) loadApps();
     loadIcons(); refreshTiles(); dockSync(); dockKick();
     SetCoalescableTimer(gHwnd, T_TRIM, 30000, nullptr, 5000);  // devolver la memoria de cargar iconos
+}
+static void iconsCheck() {
+    if (!iconsStale()) return;
+    iconSeen.clear(); freeIcons(); freeRunIcons(); loadIcons(); cacheValid = false;
+    if (dOn) dockRefresh();
 }
 static void dockAppsChanged() {
     ctxTile = -1; closeFolder(false);
@@ -5311,6 +5345,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(h, DT_HIDE);
             if (!dShown) dockUpdateShown();
             FILETIME fs = fileStamp(appsFile); if (CompareFileTime(&fs, &appsStamp) != 0) dockRefresh();  // atajos.txt editado a mano
+            iconsCheck();
         }
         dMxT = x;        { DockCtx c; int id = hitAt(lp); if (id != hoverId) hoverId = id; }
         dockPreviewUpdate(false);
